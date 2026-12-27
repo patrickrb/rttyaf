@@ -20,6 +20,7 @@ import com.k1af.rttyaf.R;
 import com.k1af.rttyaf.bluetooth.BluetoothSerialListener;
 import com.k1af.rttyaf.bluetooth.BluetoothSerialService;
 import com.k1af.rttyaf.bluetooth.BluetoothSerialSocket;
+import com.k1af.rttyaf.handoff.RigHandoffGate;
 import com.k1af.rttyaf.ui.ToastMessage;
 
 import java.io.IOException;
@@ -164,6 +165,12 @@ public class BluetoothRigConnector extends BaseRigConnector implements ServiceCo
      * Serial + UI
      */
     public void socketConnect() {
+        // The rig is on loan to a sibling app (or we let go of it in the background).
+        // sendCommand() reconnects on every write to a closed socket, and the rig's poll
+        // timers keep writing — without this the link would be taken straight back.
+        if (RigHandoffGate.isYielded()) {
+            return;
+        }
         try {
             ToastMessage.show(String.format(
                     GeneralVariables.getStringFromResource(R.string.connect_bluetooth_spp)

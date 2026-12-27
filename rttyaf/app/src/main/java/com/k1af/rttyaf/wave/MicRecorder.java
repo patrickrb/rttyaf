@@ -99,9 +99,11 @@ public class MicRecorder {
                 GeneralVariables.usbAudioInputVendorId,
                 GeneralVariables.usbAudioInputProductId));
 
-        // Check if USB audio input is selected
-        if (GeneralVariables.audioInputDeviceId == -1
-                && GeneralVariables.usbAudioInputVendorId != 0) {
+        // Check if USB audio input is selected — and the rig is not on loan to a
+        // sibling app (see RigHandoffGate).
+        if (com.k1af.rttyaf.handoff.RigHandoffGate.mayOpenUsbAudioInput(
+                GeneralVariables.audioInputDeviceId,
+                GeneralVariables.usbAudioInputVendorId)) {
             try {
                 usbAudioDevice = openUsbAudioInput();
             } catch (Exception e) {
@@ -506,9 +508,10 @@ public class MicRecorder {
         useUsbAudio = false;
         usbAudioDevice = null;
 
-        // Re-check for USB audio input
-        if (GeneralVariables.audioInputDeviceId == -1
-                && GeneralVariables.usbAudioInputVendorId != 0) {
+        // Re-check for USB audio input (never while the rig is on loan to a sibling app)
+        if (com.k1af.rttyaf.handoff.RigHandoffGate.mayOpenUsbAudioInput(
+                GeneralVariables.audioInputDeviceId,
+                GeneralVariables.usbAudioInputVendorId)) {
             try {
                 usbAudioDevice = openUsbAudioInput();
             } catch (Exception e) {

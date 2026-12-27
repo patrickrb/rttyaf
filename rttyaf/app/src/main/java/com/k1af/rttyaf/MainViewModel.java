@@ -59,6 +59,12 @@ import com.k1af.rttyaf.connector.BluetoothRigConnector;
 import com.k1af.rttyaf.connector.CableConnector;
 import com.k1af.rttyaf.connector.CableSerialPort;
 import com.k1af.rttyaf.connector.ConnectMode;
+import com.k1af.rttyaf.handoff.RigDialPolicy;
+import com.k1af.rttyaf.handoff.RigHandoff;
+import com.k1af.rttyaf.handoff.RigHandoffController;
+import com.k1af.rttyaf.handoff.RigHandoffGate;
+import com.k1af.rttyaf.handoff.RigHandoffPlan;
+import com.k1af.rttyaf.handoff.RigHardReset;
 import com.k1af.rttyaf.connector.FlexConnector;
 import com.k1af.rttyaf.connector.IComWifiConnector;
 import com.k1af.rttyaf.connector.X6100Connector;
@@ -252,7 +258,7 @@ public class MainViewModel extends ViewModel {
             // setOperationBand() no-ops if the rig isn't actually connected and has its
             // own settle delay, so a short post keeps us off the connect-callback thread
             // without racing the link coming up.
-            new Handler(Looper.getMainLooper()).postDelayed(MainViewModel.this::setOperationBand, 1500);
+            new Handler(Looper.getMainLooper()).postDelayed(MainViewModel.this::pushBandAfterConnect, 1500);
             // (Re)start the liveness watchdog for this connection.
             startCatLivenessWatchdog();
         }
@@ -413,6 +419,15 @@ public class MainViewModel extends ViewModel {
         if (viewModel == null) {
             viewModel = new ViewModelProvider(owner).get(MainViewModel.class);
         }
+        return viewModel;
+    }
+
+    /**
+     * The live view model without creating one, or null when the UI has not run yet this
+     * process. For process-lifetime callers (the rig handoff) that must never hold on to
+     * an activity's view model themselves.
+     */
+    public static MainViewModel peekInstance() {
         return viewModel;
     }
 
@@ -726,7 +741,11 @@ public class MainViewModel extends ViewModel {
         new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
             @Override
             public void run() {
-                setOperationBand();//set carrier frequency
+                // Not straight after a pause in the background (see RigDialPolicy); the
+                // push that follows onConnected settles it.
+                if (rigDial.pushesBand()) {
+                    setOperationBand();//set carrier frequency
+                }
             }
         }, 1000);
 
@@ -908,7 +927,6 @@ public class MainViewModel extends ViewModel {
      * Create different rig models based on the instruction set
      */
     private void connectRig() {
-
         if (baseRig != null) {
             baseRig.onDisconnecting();
         }
@@ -1098,6 +1116,286 @@ public class MainViewModel extends ViewModel {
         baseRig.getConnector().connect();
     }
 
+    // ---- Rig handoff between the ks3ckc radio apps (see handoff.RigHandoffProtocol) ----
+
+    /**
+     * The last release gave up the Bluetooth hands-free link, so a reclaim brings it back.
+     * Set by the release itself rather than by whether the link happened to be up: an over
+     * cancelled for the handoff leaves it paused, and it must still come back afterwards.
+     */
+    private boolean bluetoothAudioDroppedForHandoff = false;
+
+    /** Whether a reconnect retunes the rig or leaves the operator's dial alone. */
+    private final RigDialPolicy rigDial = new RigDialPolicy();
+
+    /**
+     * A sibling app has, or had, the rig: it asked for it, or it answered our claim by
+     * letting go. It left the dial on its own frequency, so the reconnect puts this app's
+     * band back.
+     */
+    public void noteSiblingHadRig() {
+        rigDial.forceBandPush();
+    }
+
+    /**
+     * Due a moment after every connect: put the app's band and mode on the rig — except
+     * straight after a pause in the background during which no other app had the rig,
+     * when the dial is wherever the operator left it (see {@link RigDialPolicy}).
+     */
+    private void pushBandAfterConnect() {
+        if (rigDial.consumePushDecision()) {
+            setOperationBand();
+        } else {
+            fileLog("RigHandoff: reconnected after a background pause, leaving the rig's dial alone");
+        }
+    }
+
+    /** An RTTY over or a tune carrier is on the air (rig-handoff view). */
+    public boolean isTransmittingForHandoff() {
+        return RigHandoffPlan.isOnAir(
+                rttyTransmitter != null && rttyTransmitter.isTransmitting(),
+                tuneCarrier != null && tuneCarrier.isTuning());
+    }
+
+    /**
+     * Stop whatever is on the air because a sibling app is taking the rig over. Each stop
+     * only flags its audio worker; the worker drops PTT on its way out, which is why the
+     * handoff waits {@code RigHandoffController.UNKEY_GRACE_MS} before closing the link.
+     */
+    public void stopTransmitForHandoff() {
+        if (rttyTransmitter != null) rttyTransmitter.stop();
+        if (tuneCarrier != null) tuneCarrier.stop();
+    }
+
+    /**
+     * Let go of the rig — for a sibling app, or because this app has been in the
+     * background (see {@code RigHandoffController}). With {@code RigHandoffGate} already
+     * set, nothing here can be reopened behind our back:
+     * <ul>
+     *   <li>the CAT link is closed, whatever it runs over (USB serial, Bluetooth serial,
+     *       network);</li>
+     *   <li>a Bluetooth rig's hands-free (SCO) audio link is given up;</li>
+     *   <li>a direct-USB audio input is rebuilt, coming back up on the phone's own input.
+     *       The rebuild runs off the main thread because it joins the old capture
+     *       thread.</li>
+     * </ul>
+     */
+    public void releaseRigForHandoff() {
+        fileLog("RigHandoff: releasing rig (connected=" + isRigConnected()
+                + " connectMode=" + GeneralVariables.connectMode
+                + " to=" + RigHandoffGate.yieldedTo() + ")");
+        rigDial.onReleased(RigHandoffGate.isParked());
+        if (baseRig != null && baseRig.getConnector() != null) {
+            try {
+                baseRig.getConnector().disconnect();
+            } catch (RuntimeException e) {
+                // A connector that fails to close cleanly must not stop the audio below
+                // from being given up as well.
+                fileLog("RigHandoff: CAT disconnect failed: " + e);
+            }
+        }
+        if (RigHandoffPlan.releasesBluetoothAudio(GeneralVariables.connectMode)) {
+            dropBluetoothAudioForHandoff();
+            bluetoothAudioDroppedForHandoff = true;
+        }
+        if (RigHandoffPlan.rebuildsAudioOnRelease(GeneralVariables.audioInputDeviceId,
+                GeneralVariables.usbAudioInputVendorId)) {
+            Thread t = new Thread(this::reinitializeAudioInput, "RigHandoffRelease");
+            t.setDaemon(true);
+            t.start();
+        }
+    }
+
+    /**
+     * Give up this app's claim on the Bluetooth hands-free link. Unlike
+     * {@link #setBlueToothOff()} it does not switch the phone to its speaker: that would
+     * be a fresh routing request made from the background, on top of the sibling app that
+     * is about to use the very same link.
+     */
+    private void dropBluetoothAudioForHandoff() {
+        Context ctx = GeneralVariables.getMainContext();
+        if (ctx == null) return;
+        AudioManager audioManager = (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
+        if (audioManager == null) return;
+        try {
+            boolean wasOn = audioManager.isBluetoothScoOn();
+            audioManager.setBluetoothScoOn(false);
+            audioManager.stopBluetoothSco();
+            fileLog("RigHandoff: Bluetooth audio released (wasOn=" + wasOn + ")");
+        } catch (RuntimeException e) {
+            fileLog("RigHandoff: Bluetooth audio release failed: " + e);
+        }
+    }
+
+    /**
+     * Take the rig back after a handoff (or after a sibling confirmed it let go).
+     * Deliberately gentle: a healthy link and a live USB audio stream are left alone, so
+     * a redundant call never punches a gap into what is being copied.
+     */
+    public void reclaimRigAfterHandoff() {
+        boolean connected = isRigConnected();
+        boolean hasConnector = baseRig != null && baseRig.getConnector() != null;
+        boolean usbAudioWanted = RigHandoffGate.mayOpenUsbAudioInput(
+                GeneralVariables.audioInputDeviceId, GeneralVariables.usbAudioInputVendorId);
+        boolean usbAudioLive = hamRecorder != null && hamRecorder.isUsingUsbDirect();
+        fileLog("RigHandoff: reclaiming rig (connected=" + connected
+                + " hasConnector=" + hasConnector
+                + " usbAudioWanted=" + usbAudioWanted + " usbAudioLive=" + usbAudioLive
+                + " btAudioDropped=" + bluetoothAudioDroppedForHandoff + ")");
+        switch (RigHandoffPlan.planReclaim(connected, hasConnector,
+                GeneralVariables.connectMode == ConnectMode.USB_CABLE)) {
+            case RECONNECT_EXISTING:
+                reconnectRig();
+                break;
+            case SCAN_USB:
+                // The port scan drives auto-connect, which builds a new rig object.
+                getUsbDevice();
+                break;
+            default:
+                break;
+        }
+        if (RigHandoffPlan.restoresBluetoothAudio(bluetoothAudioDroppedForHandoff,
+                GeneralVariables.connectMode, isBTConnected())) {
+            setBlueToothOn();
+        }
+        bluetoothAudioDroppedForHandoff = false;
+        if (RigHandoffPlan.rebuildsAudioOnReclaim(usbAudioWanted, usbAudioLive)) {
+            Thread t = new Thread(this::reinitializeAudioInput, "RigHandoffReclaim");
+            t.setDaemon(true);
+            t.start();
+        }
+    }
+
+    /**
+     * The operator's "Take control of radio" button: a hard reset of this app's hold on
+     * the rig. Claims the rig from sibling apps, stops anything on the air, drops the
+     * CAT link, asks again for every USB permission this app needs and does not hold,
+     * then reconnects the rig and rebuilds its audio. See {@link RigHardReset}.
+     *
+     * @return what was found and what is missing, so the button can tell the operator
+     *         whether a permission prompt is coming or everything was already allowed
+     */
+    public RigHardReset.Result hardResetRigConnection() {
+        fileLog("RigReset: hard reset requested (connected=" + isRigConnected()
+                + " yieldedTo=" + RigHandoffGate.yieldedTo() + ")");
+        // 1. Claim the rig: opens the gate and tells the siblings to let go.
+        RigHandoffController handoff = RigHandoff.get();
+        if (handoff != null) {
+            handoff.onForegrounded(System.currentTimeMillis());
+        }
+        // 2. Stop anything on the air. The link stays open until the unkey has gone out.
+        final boolean onAir = isTransmittingForHandoff();
+        stopTransmitForHandoff();
+        final boolean hadConnector = baseRig != null && baseRig.getConnector() != null;
+        // 3. What is attached and what may not be opened — known now, so the button can
+        //    say what to expect. The serial device is asked for by the reconnect below.
+        final boolean usbCable = GeneralVariables.connectMode == ConnectMode.USB_CABLE;
+        final java.util.List<RigHardReset.UsbId> attached = attachedUsbIds(usbCable);
+        final int found = RigHardReset.rigDevices(attached).size();
+        final int missing = RigHardReset.missingPermission(attached).size();
+        fileLog("RigReset: rig USB devices found=" + found + " missingPermission=" + missing
+                + " onAir=" + onAir);
+        final RigHardReset.Reconnect plan = RigHardReset.planReconnect(usbCable, hadConnector);
+        final Handler main = new Handler(Looper.getMainLooper());
+        main.postDelayed(() -> {
+            // 4. Tear down, and raise the missing permission dialogs.
+            if (baseRig != null && baseRig.getConnector() != null) {
+                try {
+                    baseRig.getConnector().disconnect();
+                } catch (RuntimeException e) {
+                    fileLog("RigReset: CAT disconnect failed: " + e);
+                }
+            }
+            final int asked = requestMissingUsbAudioPermissions(attached);
+            // 5. Reconnect once the siblings have had time to release.
+            main.postDelayed(() -> {
+                if (RigHandoffGate.isYielded()) {
+                    // The operator left again, or opened a sibling, before we got here.
+                    fileLog("RigReset: rig handed to " + RigHandoffGate.yieldedTo()
+                            + ", not reconnecting");
+                    return;
+                }
+                fileLog("RigReset: reconnecting (" + plan + ", permissionDialogs=" + asked + ")");
+                // A hard reset always puts the app's band back on the rig.
+                rigDial.forceBandPush();
+                switch (plan) {
+                    case SCAN_USB:
+                        getUsbDevice();
+                        break;
+                    case RECONNECT_EXISTING:
+                        reconnectRig();
+                        break;
+                    default:
+                        break;
+                }
+                // A Bluetooth rig's audio: bring the hands-free link up as at launch.
+                if (ScoPolicy.shouldEnterHeadsetMode(GeneralVariables.connectMode, isBTConnected())) {
+                    setBlueToothOn();
+                }
+                // Unconditional, unlike the gentle reclaim: this is the hard reset.
+                Thread t = new Thread(this::reinitializeAudioInput, "RigHardReset");
+                t.setDaemon(true);
+                t.start();
+            }, RigHardReset.RECONNECT_DELAY_MS);
+        }, RigHardReset.teardownDelayMs(onAir));
+        return new RigHardReset.Result(found, missing, usbCable);
+    }
+
+    /**
+     * Every attached USB device, tagged with how this app would use it: the operator's
+     * configured audio device, and (in USB-cable mode) a serial port for the CAT link.
+     */
+    private java.util.List<RigHardReset.UsbId> attachedUsbIds(boolean usbCable) {
+        java.util.List<RigHardReset.UsbId> ids = new ArrayList<>();
+        Context context = GeneralVariables.getMainContext();
+        if (context == null) return ids;
+        UsbManager usbManager = (UsbManager) context.getSystemService(Context.USB_SERVICE);
+        if (usbManager == null) return ids;
+        java.util.List<CableSerialPort.SerialPort> ports = usbCable
+                ? CableSerialPort.listSerialPorts(context)
+                : new ArrayList<CableSerialPort.SerialPort>();
+        for (UsbDevice d : usbManager.getDeviceList().values()) {
+            boolean audio = GeneralVariables.isConfiguredUsbAudioInput(
+                    d.getVendorId(), d.getProductId())
+                    || GeneralVariables.isConfiguredUsbAudioOutput(
+                    d.getVendorId(), d.getProductId());
+            boolean serial = false;
+            for (CableSerialPort.SerialPort p : ports) {
+                if (p.deviceId == d.getDeviceId()) {
+                    serial = true;
+                    break;
+                }
+            }
+            ids.add(new RigHardReset.UsbId(d.getVendorId(), d.getProductId(),
+                    audio, serial, usbManager.hasPermission(d)));
+        }
+        return ids;
+    }
+
+    /**
+     * Raise a permission dialog for each configured USB audio device this app may not
+     * open. A grant rebinds the audio input (see {@link #requestUsbPermissionIfNeeded}).
+     */
+    private int requestMissingUsbAudioPermissions(java.util.List<RigHardReset.UsbId> attached) {
+        Context context = GeneralVariables.getMainContext();
+        if (context == null) return 0;
+        UsbManager usbManager = (UsbManager) context.getSystemService(Context.USB_SERVICE);
+        if (usbManager == null) return 0;
+        int asked = 0;
+        for (RigHardReset.UsbId id : RigHardReset.audioDevicesToAsk(attached)) {
+            for (UsbDevice d : usbManager.getDeviceList().values()) {
+                if (d.getVendorId() == id.vendorId && d.getProductId() == id.productId) {
+                    fileLog(String.format("RigReset: asking USB permission for audio %04X:%04X",
+                            id.vendorId, id.productId));
+                    requestUsbPermissionIfNeeded(d);
+                    asked++;
+                    break;
+                }
+            }
+        }
+        return asked;
+    }
+
     /**
      * Get the serial port device list
      */
@@ -1109,6 +1407,9 @@ public class MainViewModel extends ViewModel {
 
 
     public void startSco() {
+        // Not while the rig is on loan: the end of a cancelled over (endKeying) would
+        // otherwise take the hands-free link straight back.
+        if (RigHandoffGate.isYielded()) return;
         AudioManager audioManager = (AudioManager) GeneralVariables.getMainContext()
                 .getSystemService(Context.AUDIO_SERVICE);
         if (audioManager == null) return;
@@ -1136,6 +1437,9 @@ public class MainViewModel extends ViewModel {
 
 
     public void setBlueToothOn() {
+        // Not while the rig is on loan: a headset-profile event in the background would
+        // otherwise take the hands-free link back from the app the operator is using.
+        if (RigHandoffGate.isYielded()) return;
         AudioManager audioManager = (AudioManager) GeneralVariables.getMainContext()
                 .getSystemService(Context.AUDIO_SERVICE);
         if (audioManager == null) return;
