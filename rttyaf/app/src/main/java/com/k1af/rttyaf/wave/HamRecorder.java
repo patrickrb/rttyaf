@@ -186,6 +186,11 @@ public class HamRecorder {
         isRunning = false;
     }
 
+    /** Whether capture currently holds the rig's sound card directly over USB. */
+    public boolean isUsingUsbDirect() {
+        return micRecorder.isUsingUsbDirect();
+    }
+
     /**
      * Reinitialize the mic recorder to pick up newly connected USB audio devices.
      * The data listener is wired first, so the capture the reinit restarts

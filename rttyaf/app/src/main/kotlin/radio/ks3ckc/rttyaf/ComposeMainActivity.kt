@@ -104,6 +104,10 @@ class ComposeMainActivity : AppCompatActivity() {
         mainViewModel = MainViewModel.getInstance(this)
         ToastMessage.getInstance()
 
+        // One rig, several ks3ckc apps: whichever is in front of the operator owns it.
+        // Installed before anything connects so a sibling's request is never missed.
+        installRigHandoff(applicationContext)
+
 
         // Forward every TX-volume change to the native USB-direct write loop so a
         // slider move (or hardware-button / ALC auto-volume change) attenuates the
@@ -574,7 +578,18 @@ class ComposeMainActivity : AppCompatActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        // We are in front of the operator: ask any sibling app to let go of the rig,
+        // and take it back if we had lent it out or let go of it in the background.
+        rigHandoffForegrounded()
+    }
+
     override fun onStop() {
+        // Out of sight: RTTYAF keeps nothing running in the background, so unless the
+        // operator is back within a few seconds it lets go of the rig, leaving it free
+        // for whichever sibling app is opened next.
+        rigHandoffBackgrounded()
         // A tune carrier must never outlive the operator's attention (issue
         // #408): backgrounding or swiping the app away mid-tune force-stops the
         // tone and drops PTT. Normal FT8 TX is left alone — it is cycle-bounded
@@ -604,6 +619,11 @@ class ComposeMainActivity : AppCompatActivity() {
             fileLog("autoConnect: no serial ports detected")
             return
         }
+        rigOnLoanTo()?.let {
+            // A sibling app is using the rig; a port (re)appearing must not steal it back.
+            fileLog("autoConnect: rig handed to $it, skipping")
+            return
+        }
         if (mainViewModel.isRigConnected()) {
             fileLog("autoConnect: rig already connected, skipping")
             return
@@ -631,6 +651,11 @@ class ComposeMainActivity : AppCompatActivity() {
      * so it is unit-testable; this method only collects Android state and acts on CONNECT.
      */
     private fun autoConnectBluetoothIfNeeded() {
+        rigOnLoanTo()?.let {
+            // Same rule as USB: a late permission grant must not take the rig back.
+            fileLog("autoConnectBT: rig handed to $it, skipping")
+            return
+        }
         val adapter = bluetoothAdapter(this)
         val addr = GeneralVariables.bluetoothDeviceAddress
         // A corrupted/legacy persisted value would make getRemoteDevice() throw
